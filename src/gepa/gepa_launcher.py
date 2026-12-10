@@ -1286,6 +1286,50 @@ def optimize_anything(
     if config is None:
         config = GEPAConfig()
 
+    engine, str_candidate_mode = build_optimize_anything(
+        seed_candidate,
+        evaluator=evaluator,
+        batch_evaluator=batch_evaluator,
+        dataset=dataset,
+        valset=valset,
+        objective=objective,
+        background=background,
+        config=config,
+    )
+
+    # --- 16. Run optimization ---
+    logger = config.tracking.logger
+    with engine.experiment_tracker:
+        if isinstance(logger, Logger):
+            with logger:
+                state = engine.run()
+        else:
+            state = engine.run()
+
+    return GEPAResult.from_state(
+        state,
+        run_dir=config.engine.run_dir,
+        seed=config.engine.seed,
+        str_candidate_key=_STR_CANDIDATE_KEY if str_candidate_mode else None,
+    )
+
+
+def build_optimize_anything(
+    seed_candidate: str | Candidate | None = None,
+    *,
+    evaluator: Callable[..., Any] | None = None,
+    batch_evaluator: Callable[..., Any] | None = None,
+    dataset: list[DataInst] | None = None,
+    valset: list[DataInst] | None = None,
+    objective: str | None = None,
+    background: str | None = None,
+    config: GEPAConfig,
+) -> tuple[GEPAEngine, bool]:
+    """Build the engine that :func:`optimize_anything` runs, without running it.
+
+    Takes the arguments of :func:`optimize_anything` with a resolved ``config``.
+    Returns the engine and whether candidates are plain strings.
+    """
     # Detect seed generation mode: when seed_candidate is None, the LLM
     # will generate the initial candidate from the objective.
     needs_seed_generation = False
@@ -1762,18 +1806,4 @@ def optimize_anything(
         evaluation_cache=evaluation_cache,
     )
 
-    # --- 16. Run optimization ---
-    logger = config.tracking.logger
-    with experiment_tracker:
-        if isinstance(logger, Logger):
-            with logger:
-                state = engine.run()
-        else:
-            state = engine.run()
-
-    return GEPAResult.from_state(
-        state,
-        run_dir=config.engine.run_dir,
-        seed=config.engine.seed,
-        str_candidate_key=_STR_CANDIDATE_KEY if str_candidate_mode else None,
-    )
+    return engine, str_candidate_mode
