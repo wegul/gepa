@@ -19,7 +19,8 @@ import threading
 import time
 import uuid
 
-from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+from openai import (APIConnectionError, AsyncOpenAI, AuthenticationError, DefaultAsyncHttpxClient, NotFoundError,
+                    PermissionDeniedError)
 import yaml
 
 from evoserve import TaskSpec, run
@@ -29,7 +30,7 @@ from evoserve.requests import (async_on_request, async_on_response, call_context
 from evoserve.state import ArchiveState, Candidate, Program, Result
 from evoserve.winner import write_winner
 from gepa.core.adapter import invoke_batch_evaluate
-from gepa.core.state import new_iteration_id
+from gepa.core.state import ValsetEvaluation, new_iteration_id
 from gepa.gepa_launcher import EngineConfig, GEPAConfig, ReflectionConfig, build_optimize_anything
 from gepa.proposer.base import CandidateProposal
 
@@ -73,6 +74,8 @@ class GEPASteps:
         self.spec = spec
         self.lock = threading.Lock()
         self.records, self.metrics = {}, {}
+        self.traces = {}  # One-example workloads: the traced evaluation of each program, reused as its parent score.
+        self.stopped = False
         self.session = ExitStack()
 
     async def start(self, capacity):
@@ -85,6 +88,11 @@ class GEPASteps:
         config = yaml.safe_load((spec.workload / "config.yaml").read_text())
         objective = (config.get("gepa") or {}).get("objective") or config["prompt"]["system_message"]
         self.executor = ThreadPoolExecutor(capacity)
+        self.loop = asyncio.get_running_loop()
+        self.client = AsyncOpenAI(api_key="local", base_url=spec.endpoint, max_retries=0,
+                                  timeout=spec.algorithm.get("request_timeout", 1800),
+                                  http_client=DefaultAsyncHttpxClient(event_hooks={
+                                      "request": [async_on_request], "response": [async_on_response]}))
         try:
             await self._setup(spec, blocks, objective)
         except BaseException:
@@ -131,18 +139,25 @@ class GEPASteps:
         return results
 
     def _reflect(self, prompt):
+        """GEPA's reflection model: the request runs on the task's event loop, which cancels it on exit."""
         messages = prompt if isinstance(prompt, list) else [{"role": "user", "content": prompt}]
-        return asyncio.run(self._complete(messages))
+        future = asyncio.run_coroutine_threadsafe(self._complete(messages), self.loop)
+        while True:
+            try:
+                return future.result(timeout=1)
+            except TimeoutError:
+                if self.loop.is_closed():  # The task ended before it ran or finished this request.
+                    raise asyncio.CancelledError from None
+
+    def _check_running(self):
+        if self.stopped:  # The task has stopped; nothing reads this attempt any more.
+            raise asyncio.CancelledError
 
     async def _complete(self, messages):
         spec, options = self.spec, self.spec.algorithm
         kwargs = {key: options[key] for key in ("max_tokens", "temperature", "reasoning_effort") if key in options}
-        async with AsyncOpenAI(api_key="local", base_url=spec.endpoint, max_retries=0,
-                               timeout=options.get("request_timeout", 1800),
-                               http_client=DefaultAsyncHttpxClient(event_hooks={
-                                   "request": [async_on_request], "response": [async_on_response]})) as client:
-            response = await measured_completion(client, model=spec.served_model_name, messages=messages,
-                                                 seed=spec.seed, **kwargs)
+        response = await measured_completion(self.client, model=spec.served_model_name, messages=messages,
+                                             seed=spec.seed, **kwargs)
         values = current_tags()
         if "evoserve_reservation" in values:
             await notify_inference_done(spec.allocation, values)
@@ -181,20 +196,32 @@ class GEPASteps:
         engine, proposer, state = self.engine, self.proposer, self.state
         parent = state.program_candidates[parent_idx]
         batch, seconds = proposer.trainset.fetch(example_ids), {}
+        single = self.examples is None  # One example: every minibatch is the whole validation set.
 
         def evaluate(program, stage):
+            self._check_running()
             _label.set(f"{candidate.id}/{stage}")
             started = time.time()
             (evaluation,) = invoke_batch_evaluate(engine.adapter, [(program, batch)], capture_traces=True)
             seconds[stage] = time.time() - started
+            with self.lock:
+                state.increment_evals(len(example_ids))
             return evaluation
 
-        before = evaluate(parent, "parent")
+        # A one-example parent was already scored on this example; only the seed lacks a traced evaluation.
+        before = self.traces.get(parent_idx) if single else None
+        if before is None:
+            before = evaluate(parent, "parent")
+            if single:
+                self.traces.setdefault(parent_idx, before)
         dataset = engine.adapter.make_reflective_dataset(parent, before, components)
         started = time.time()
         try:
             texts = proposer.propose_new_texts(parent, dataset, components)[0]
+        except (APIConnectionError, AuthenticationError, NotFoundError, PermissionDeniedError):
+            raise  # An unreachable or misconfigured endpoint stops the task instead of failing every attempt.
         except Exception as error:  # GEPA skips a proposal whose reflection fails.
+            self._check_running()
             return Result(candidate.id, error=f"Reflection failed: {error}"[:2000],
                           inference_seconds=time.time() - started, parent_id=candidate.parent_id)
         reflection = time.time() - started
@@ -202,21 +229,31 @@ class GEPASteps:
         after = evaluate(child, "child")
         proposal = CandidateProposal(child, [parent_idx], example_ids, before.scores, after.scores)
         with self.lock:
-            state.increment_evals(2 * len(example_ids))
             accepted = engine.acceptance_criterion.should_accept(proposal, state)
 
         score, scored = None, None
         if accepted:
-            _label.set(f"{candidate.id}/validation")
-            started = time.time()
-            (valset_evaluation, count), = engine._evaluate_programs_on_valset([child], state)
-            seconds["validation"] = time.time() - started
+            if single:  # The child's minibatch evaluation is its validation evaluation.
+                by_id = lambda values: dict(zip(example_ids, values)) if values is not None else None
+                valset_evaluation = ValsetEvaluation(by_id(after.outputs), by_id(after.scores),
+                                                     by_id(after.objective_scores))
+                count, stage = 0, "child"
+            else:
+                self._check_running()
+                _label.set(f"{candidate.id}/validation")
+                started = time.time()
+                (valset_evaluation, count), = engine._evaluate_programs_on_valset([child], state)
+                seconds["validation"] = time.time() - started
+                stage = "validation"
             with self.lock:
+                self._check_running()
                 index, _ = engine._add_evaluated_program(child, state, [parent_idx], valset_evaluation, count,
                                                          iteration_id=iteration)
                 self.ids[index] = candidate.id
                 score = engine.val_evaluation_policy.get_valset_score(index, state)
-            scored = self.records[f"{candidate.id}/validation"]
+            if single:
+                self.traces[index] = after
+            scored = self.records[f"{candidate.id}/{stage}"]
         elif len(example_ids) == len(engine.valset):  # The batch is the whole validation set.
             score, scored = mean(after.scores), self.records[f"{candidate.id}/child"]
         metrics, artifacts = summary(scored) if scored else ({}, {})
@@ -230,6 +267,7 @@ class GEPASteps:
                       parent_id=candidate.parent_id)
 
     async def stop(self):
+        self.stopped = True
         try:
             with self.lock:
                 policy, state = self.engine.val_evaluation_policy, self.state
@@ -242,7 +280,10 @@ class GEPASteps:
                 state.save(self.engine.run_dir)
         finally:
             self.executor.shutdown(wait=False)
-            self.session.close()
+            try:
+                await self.client.close()
+            finally:
+                self.session.close()
 
 
 def main(task_dir):
