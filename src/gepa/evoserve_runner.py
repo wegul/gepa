@@ -100,9 +100,9 @@ class GEPASteps:
             raise
 
     async def _setup(self, spec, blocks, objective):
-        self.examples = self.evaluator.examples() if hasattr(self.evaluator, "examples") else None
         if hasattr(self.evaluator, "session"):
             self.session.enter_context(self.evaluator.session(spec.task_dir))
+        self.examples = self.evaluator.examples() if hasattr(self.evaluator, "examples") else None
         settings = GEPAConfig(
             engine=EngineConfig(run_dir=str(spec.task_dir / "output/gepa_state"), seed=spec.seed),
             reflection=ReflectionConfig(reflection_lm=self._reflect))
